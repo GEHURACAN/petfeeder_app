@@ -33,7 +33,7 @@ jobs:
           flet build apk \
             --project "PetFeeder" \
             --org "com.equipo.petfeeder" \
-            --permissions android.permission.POST_NOTIFICATIONS android.permission.INTERNET
+            --android-permissions android.permission.POST_NOTIFICATIONS=true android.permission.INTERNET=true
 
       - name: Publicar APK descargable
         uses: actions/upload-artifact@v4
