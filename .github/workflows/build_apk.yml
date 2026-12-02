@@ -1,0 +1,42 @@
+name: Compilar APK PetFeeder
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar código del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Instalar Flet y dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compilar APK con Flet
+        run: |
+          flet build apk \
+            --project "PetFeeder" \
+            --org "com.equipo.petfeeder" \
+            --permissions android.permission.POST_NOTIFICATIONS android.permission.INTERNET
+
+      - name: Publicar APK descargable
+        uses: actions/upload-artifact@v4
+        with:
+          name: PetFeeder-APK
+          path: build/apk/*.apk
