@@ -1,6 +1,8 @@
 import flet as ft
 import requests
 import threading
+import asyncio
+import json
 import time
 import subprocess
 import sys
@@ -10,6 +12,17 @@ try:
     from plyer import notification as nativo_notif
 except ImportError:
     nativo_notif = None
+
+try:
+    from bleak import BleakScanner, BleakClient
+    BLE_DISPONIBLE = True
+except ImportError:
+    BLE_DISPONIBLE = False
+
+# UUIDs estándar Nordic UART Service (NUS) para ESP32 MicroPython
+UART_RX_CHAR_UUID = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"  # App -> ESP32
+UART_TX_CHAR_UUID = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"  # ESP32 -> App
+NOMBRE_BLE_ESP32 = "PetFeeder_BLE"
 
 
 def enviar_notificacion_externa(titulo: str, mensaje: str):
@@ -37,7 +50,7 @@ def enviar_notificacion_externa(titulo: str, mensaje: str):
 
 
 def main(page: ft.Page):
-    page.title = "PetFeeder Wi-Fi"
+    page.title = "PetFeeder Híbrido (Wi-Fi / BLE)"
     page.theme_mode = ft.ThemeMode.DARK
     page.bgcolor = "#121212"
     page.padding = 0
@@ -56,6 +69,10 @@ def main(page: ft.Page):
 
     estado = {
         "conectado": False,
+        "modo_preferido": "AUTO",  # "AUTO" (Wi-Fi -> BLE) o "BLE" (Solo Bluetooth)
+        "transporte_activo": "NINGUNO",  # "WIFI", "BLE" o "NINGUNO"
+        "fallos_wifi": 0,
+        "cola_ble": [],
         "ip": "192.168.1.85",
         "activo": True,
         "horarios": ["09:00", "13:00", "17:00"],
@@ -85,13 +102,7 @@ def main(page: ft.Page):
             border_radius=ft.BorderRadius.only(bottom_left=16, bottom_right=16, top_left=4, top_right=4),
             animate=ft.Animation(400, ft.AnimationCurve.EASE_OUT),
         )
-        txt_pct = ft.Text(
-            "0 %",
-            size=18,
-            weight=ft.FontWeight.BOLD,
-            color="white",
-        )
-        # Tapa superior del cilindro (efecto 3D)
+        txt_pct = ft.Text("0 %", size=18, weight=ft.FontWeight.BOLD, color="white")
         tapa_superior = ft.Container(
             width=ANCHO_CILINDRO,
             height=14,
@@ -99,7 +110,6 @@ def main(page: ft.Page):
             border=ft.Border.all(1.5, "#626a7d"),
             border_radius=ft.BorderRadius.all(45),
         )
-        # Cuerpo del cilindro con Stack (fondo + líquido desde abajo + reflejo + texto)
         cuerpo = ft.Container(
             width=ANCHO_CILINDRO,
             height=ALTURA_CILINDRO,
@@ -111,12 +121,7 @@ def main(page: ft.Page):
             clip_behavior=ft.ClipBehavior.HARD_EDGE,
             content=ft.Stack(
                 controls=[
-                    # Líquido/croquetas alineado al fondo
-                    ft.Container(
-                        alignment=ft.Alignment.BOTTOM_CENTER,
-                        content=relleno,
-                    ),
-                    # Reflejo vertical sutil para dar volumen cilíndrico
+                    ft.Container(alignment=ft.Alignment.BOTTOM_CENTER, content=relleno),
                     ft.Container(
                         left=10,
                         top=6,
@@ -125,11 +130,7 @@ def main(page: ft.Page):
                         bgcolor="#18ffffff",
                         border_radius=8,
                     ),
-                    # Porcentaje centrado en medio del cilindro
-                    ft.Container(
-                        alignment=ft.Alignment.CENTER,
-                        content=txt_pct,
-                    ),
+                    ft.Container(alignment=ft.Alignment.CENTER, content=txt_pct),
                 ]
             ),
         )
@@ -194,7 +195,7 @@ def main(page: ft.Page):
         page.update()
 
     # =========================================================
-    # 1. CABECERA Y CONEXIÓN WI-FI (CENTRADA)
+    # 1. CABECERA Y CONEXIÓN HÍBRIDA (WI-FI + BLUETOOTH BLE)
     # =========================================================
     txt_conexion = ft.Text("● Desconectado", color="#ff5555", weight=ft.FontWeight.BOLD, size=13)
 
@@ -229,21 +230,48 @@ def main(page: ft.Page):
         border_radius=10,
     )
 
+    def cambiar_modo_red(e):
+        estado["modo_preferido"] = selector_modo.value
+        estado["fallos_wifi"] = 0
+        estado["transporte_activo"] = "NINGUNO"
+        if selector_modo.value == "BLE":
+            input_ip.disabled = True
+            registrar_notificacion("Modo Bluetooth directo seleccionado.", "info")
+        else:
+            input_ip.disabled = False
+            registrar_notificacion("Modo Automático: Wi-Fi con respaldo BLE.", "info")
+        page.update()
+
+    selector_modo = ft.Dropdown(
+        value="AUTO",
+        width=135,
+        text_size=12,
+        border_radius=10,
+        options=[
+            ft.dropdown.Option("AUTO", "Wi-Fi → BLE"),
+            ft.dropdown.Option("BLE", "Solo BLE"),
+        ],
+        on_select=cambiar_modo_red,
+    )
+
     def alternar_conexion(e):
         if not estado["conectado"]:
             ip = input_ip.value.strip()
-            if not ip:
-                registrar_notificacion("Ingresa la dirección IP del ESP32.", "error")
+            if estado["modo_preferido"] == "AUTO" and not ip:
+                registrar_notificacion("Ingresa la IP del ESP32 o cambia a Solo BLE.", "error")
                 return
             estado["ip"] = ip
+            estado["fallos_wifi"] = 0
+            estado["transporte_activo"] = "NINGUNO"
             estado["conectado"] = True
             btn_conectar.content = "Desconectar"
             btn_conectar.bgcolor = "#dc3545"
-            txt_conexion.value = "● Conectado"
-            txt_conexion.color = "#50fa7b"
-            registrar_notificacion(f"Conectado por Wi-Fi a {ip}", "ok", externa=True, titulo_ext="PetFeeder Conectado")
+            txt_conexion.value = "● Conectando..."
+            txt_conexion.color = "#f1fa8c"
+            registrar_notificacion("Iniciando enlace con el ESP32...", "info")
         else:
             estado["conectado"] = False
+            estado["transporte_activo"] = "NINGUNO"
             btn_conectar.content = "Conectar"
             btn_conectar.bgcolor = "#1f6aa5"
             txt_conexion.value = "● Desconectado"
@@ -259,10 +287,21 @@ def main(page: ft.Page):
         on_click=alternar_conexion,
     )
 
-    wifi_bar = ft.Row(
-        alignment=ft.MainAxisAlignment.CENTER,
-        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-        controls=[input_ip, btn_conectar],
+    wifi_bar = ft.Column(
+        spacing=8,
+        controls=[
+            ft.Row(
+                alignment=ft.MainAxisAlignment.CENTER,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[input_ip, selector_modo],
+            ),
+            ft.Row(
+                alignment=ft.MainAxisAlignment.CENTER,
+                controls=[
+                    ft.Container(expand=True, content=btn_conectar),
+                ],
+            ),
+        ],
     )
 
     # =========================================================
@@ -287,7 +326,6 @@ def main(page: ft.Page):
         text_align=ft.TextAlign.CENTER,
     )
 
-    # Crear los dos cilindros visuales
     cilindro_plato, relleno_plato, txt_pct_plato = crear_cilindro("#50fa7b")
     cilindro_tolva, relleno_tolva, txt_pct_tolva = crear_cilindro("#bd93f9")
     txt_pct_tolva.value = "-- %"
@@ -318,7 +356,6 @@ def main(page: ft.Page):
             spacing=10,
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
-                # Fila Estado
                 ft.Row(
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     controls=[
@@ -326,7 +363,6 @@ def main(page: ft.Page):
                         ft.Row(spacing=6, controls=[txt_estado_sis, switch_activo]),
                     ],
                 ),
-                # Programación centrada
                 ft.Column(
                     spacing=2,
                     horizontal_alignment=ft.CrossAxisAlignment.CENTER,
@@ -335,15 +371,11 @@ def main(page: ft.Page):
                         txt_prog_activa,
                     ],
                 ),
-
                 ft.Divider(height=1, color="#333333"),
-
-                # LOS DOS CILINDROS LADO A LADO BIEN CENTRADOS
                 ft.Row(
                     alignment=ft.MainAxisAlignment.SPACE_EVENLY,
                     vertical_alignment=ft.CrossAxisAlignment.START,
                     controls=[
-                        # Columna Cilindro 1: Plato
                         ft.Container(
                             bgcolor="#262930",
                             border_radius=12,
@@ -360,7 +392,6 @@ def main(page: ft.Page):
                             ),
                         ),
                         ft.Container(width=8),
-                        # Columna Cilindro 2: Contenedor / Tolva
                         ft.Container(
                             bgcolor="#262930",
                             border_radius=12,
@@ -378,8 +409,6 @@ def main(page: ft.Page):
                         ),
                     ],
                 ),
-
-                # Resumen de porción y flujo centrado debajo de ambos cilindros
                 ft.Container(
                     bgcolor="#262930",
                     border_radius=10,
@@ -473,11 +502,11 @@ def main(page: ft.Page):
     modal_info = ft.AlertDialog(
         title=ft.Text("¿Qué es / Quiénes somos?", text_align=ft.TextAlign.CENTER),
         content=ft.Text(
-            "PetFeeder — Dispensador Inteligente Wi-Fi:\n\n"
-            "• Cilindro Contenedor: Mide con sensor ultrasónico cuánta comida queda almacenada.\n"
-            "• Cilindro Plato: Detecta si ya hay croquetas en el plato.\n"
-            "• Protección automática: Si el plato tiene >= 25% de alimento, omite el llenado "
-            "(manual o programado) y envía una notificación con el motivo.",
+            "PetFeeder — Dispensador Inteligente Híbrido:\n\n"
+            "• Conexión Dual: Opera por Wi-Fi local y conmuta automáticamente a Bluetooth BLE "
+            "si no hay red disponible.\n"
+            "• Cilindro Contenedor y Plato: Monitoreo ultrasónico en tiempo real.\n"
+            "• Protección automática: Si el plato tiene >= 25% de alimento, omite el llenado.",
             text_align=ft.TextAlign.LEFT,
         ),
         actions=[ft.TextButton("Entendido", on_click=lambda e: page.pop_dialog())],
@@ -492,12 +521,7 @@ def main(page: ft.Page):
                 f"Llenado omitido ({origen}): El plato aún tiene {estado['porcentaje_plato']:.0f}% "
                 f"de alimento ({estado['dist_plato_cm']:.1f} cm). No se accionó el motor."
             )
-            registrar_notificacion(
-                razon,
-                "alerta",
-                externa=True,
-                titulo_ext="⛔ Llenado Omitido",
-            )
+            registrar_notificacion(razon, "alerta", externa=True, titulo_ext="⛔ Llenado Omitido")
             return
 
         if not estado["activo"]:
@@ -567,7 +591,7 @@ def main(page: ft.Page):
     # 5. AVISO EN TIEMPO REAL E HISTORIAL DE NOTIFICACIONES
     # =========================================================
     txt_aviso_principal = ft.Text(
-        "Conecta el ESP32 por Wi-Fi para monitorear ambos sensores.",
+        "Conecta el ESP32 por Wi-Fi o Bluetooth BLE para monitorear.",
         color="#f1fa8c",
         weight=ft.FontWeight.BOLD,
         size=13,
@@ -602,18 +626,24 @@ def main(page: ft.Page):
     )
 
     # =========================================================
-    # COMUNICACIÓN WI-FI Y ACTUALIZACIÓN DE CILINDROS
+    # COMUNICACIÓN HÍBRIDA (WI-FI + RESPALDO BLUETOOTH BLE)
     # =========================================================
     def enviar_comando(payload: dict):
         if not estado["conectado"]:
-            registrar_notificacion("Conecta primero al ESP32 por Wi-Fi.", "alerta")
+            registrar_notificacion("Conecta primero al ESP32.", "alerta")
+            return
+
+        if estado["transporte_activo"] == "BLE":
+            estado["cola_ble"].append(payload)
             return
 
         def _post():
             try:
                 requests.post(f"http://{estado['ip']}/comando", json=payload, timeout=2)
             except Exception:
-                registrar_notificacion("Error de red al enviar comando al ESP32.", "error")
+                # Si falla por Wi-Fi y estamos en AUTO, encolar por si entra BLE
+                estado["cola_ble"].append(payload)
+                registrar_notificacion("Wi-Fi sin respuesta, intentando respaldo...", "alerta")
 
         threading.Thread(target=_post, daemon=True).start()
 
@@ -621,7 +651,6 @@ def main(page: ft.Page):
         dist_tolva = float(datos.get("distancia_tolva_cm", TOLVA_VACIA_CM))
         dist_plato = float(datos.get("distancia_plato_cm", PLATO_VACIO_CM))
 
-        # 1. Actualizar Cilindro del PLATO
         estado["dist_plato_anterior_cm"] = estado["dist_plato_cm"]
         estado["dist_plato_cm"] = dist_plato
 
@@ -633,7 +662,6 @@ def main(page: ft.Page):
         color_plato = "#ffb86c" if pct_plato >= UMBRAL_OMITIR_PORCENTAJE else "#50fa7b"
         actualizar_cilindro(relleno_plato, txt_pct_plato, pct_plato, color_plato)
 
-        # 2. Flujo de croquetas
         reduccion_distancia = estado["dist_plato_anterior_cm"] - dist_plato
         if reduccion_distancia >= 0.4:
             txt_flujo_croquetas.value = "● Vaciando croquetas al plato..."
@@ -653,7 +681,6 @@ def main(page: ft.Page):
                     titulo_ext="Plato Llenado",
                 )
 
-        # 3. Botón Servir dinámico
         if pct_plato >= UMBRAL_OMITIR_PORCENTAJE:
             btn_servir.content = ft.Text(f"⛔ Plato al {pct_plato:.0f}%", size=13, weight=ft.FontWeight.BOLD, text_align=ft.TextAlign.CENTER)
             btn_servir.bgcolor = "#5a6268"
@@ -661,7 +688,6 @@ def main(page: ft.Page):
             btn_servir.content = ft.Text("🥣 Servir", size=13, weight=ft.FontWeight.BOLD, text_align=ft.TextAlign.CENTER)
             btn_servir.bgcolor = "#28a745"
 
-        # 4. Actualizar Cilindro del CONTENEDOR / TOLVA
         rango_tolva = TOLVA_VACIA_CM - TOLVA_LLENA_CM
         pct_tolva = max(0.0, min(100.0, ((TOLVA_VACIA_CM - dist_tolva) / rango_tolva) * 100.0))
 
@@ -683,7 +709,51 @@ def main(page: ft.Page):
 
         page.update()
 
+    async def sesion_bluetooth_ble():
+        if not BLE_DISPONIBLE:
+            registrar_notificacion("Librería bleak no instalada para Bluetooth.", "error")
+            await asyncio.sleep(3)
+            return
+
+        registrar_notificacion(f"Escaneando Bluetooth ({NOMBRE_BLE_ESP32})...", "info")
+        dispositivo = await BleakScanner.find_device_by_name(NOMBRE_BLE_ESP32, timeout=5.0)
+        if not dispositivo:
+            registrar_notificacion("No se encontró PetFeeder_BLE por Bluetooth.", "alerta")
+            await asyncio.sleep(2)
+            return
+
+        try:
+            async with BleakClient(dispositivo) as client:
+                estado["transporte_activo"] = "BLE"
+                txt_conexion.value = "● Conectado (BLE)"
+                txt_conexion.color = "#8be9fd"
+                registrar_notificacion("Conectado por respaldo Bluetooth BLE.", "ok", externa=True, titulo_ext="PetFeeder BLE")
+
+                def al_recibir_ble(sender, data: bytearray):
+                    try:
+                        datos = json.loads(data.decode("utf-8"))
+                        actualizar_datos_sensores(datos)
+                    except Exception:
+                        pass
+
+                await client.start_notify(UART_TX_CHAR_UUID, al_recibir_ble)
+
+                while estado["conectado"] and client.is_connected:
+                    if estado["modo_preferido"] == "AUTO" and estado["fallos_wifi"] == 0:
+                        break
+                    while estado["cola_ble"]:
+                        cmd = estado["cola_ble"].pop(0)
+                        await client.write_gatt_char(UART_RX_CHAR_UUID, json.dumps(cmd).encode("utf-8"))
+                    await asyncio.sleep(0.4)
+        except Exception:
+            registrar_notificacion("Enlace Bluetooth BLE interrumpido.", "alerta")
+        finally:
+            estado["transporte_activo"] = "NINGUNO"
+
     def bucle_segundo_plano():
+        loop_ble = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop_ble)
+
         while estado["ejecutando"]:
             ahora_hm = datetime.now().strftime("%H:%M")
             if (
@@ -696,18 +766,33 @@ def main(page: ft.Page):
                 intentar_dispensar(f"horario {ahora_hm}")
 
             if estado["conectado"]:
-                try:
-                    resp = requests.get(f"http://{estado['ip']}/estado", timeout=2)
-                    if resp.status_code == 200:
-                        actualizar_datos_sensores(resp.json())
-                except Exception:
-                    registrar_notificacion("Buscando respuesta del ESP32 por Wi-Fi...", "alerta")
+                # Si el usuario eligió Solo BLE o ya hubo 2 fallos seguidos de Wi-Fi
+                if estado["modo_preferido"] == "BLE" or estado["fallos_wifi"] >= 2:
+                    loop_ble.run_until_complete(sesion_bluetooth_ble())
+                    # Al salir de BLE en modo AUTO, reintentar Wi-Fi una vez
+                    if estado["modo_preferido"] == "AUTO":
+                        estado["fallos_wifi"] = 1
+                else:
+                    try:
+                        resp = requests.get(f"http://{estado['ip']}/estado", timeout=2)
+                        if resp.status_code == 200:
+                            estado["fallos_wifi"] = 0
+                            if estado["transporte_activo"] != "WIFI":
+                                estado["transporte_activo"] = "WIFI"
+                                txt_conexion.value = "● Conectado (Wi-Fi)"
+                                txt_conexion.color = "#50fa7b"
+                            actualizar_datos_sensores(resp.json())
+                    except Exception:
+                        estado["fallos_wifi"] += 1
+                        if estado["fallos_wifi"] < 2:
+                            registrar_notificacion("Sin respuesta Wi-Fi, reintentando...", "alerta")
+                        else:
+                            registrar_notificacion("Sin Wi-Fi. Activando respaldo Bluetooth BLE...", "alerta")
 
             time.sleep(1.0)
 
     threading.Thread(target=bucle_segundo_plano, daemon=True).start()
 
-    # Contenedor principal centrado con SafeArea para respetar la barra superior del celular
     contenedor_principal = ft.SafeArea(
         content=ft.Container(
             width=420,
