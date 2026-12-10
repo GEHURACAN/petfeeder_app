@@ -19,20 +19,18 @@ try:
 except ImportError:
     BLE_DISPONIBLE = False
 
-# UUIDs estándar Nordic UART Service (NUS) para ESP32 MicroPython
-UART_RX_CHAR_UUID = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"  # App -> ESP32
-UART_TX_CHAR_UUID = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"  # ESP32 -> App
+UART_RX_CHAR_UUID = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
+UART_TX_CHAR_UUID = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
 NOMBRE_BLE_ESP32 = "PetFeeder_BLE"
-TAM_FRAGMENTO_BLE = 20  # cabe en el MTU mínimo; el ESP32 reensambla por "\n"
+TAM_FRAGMENTO_BLE = 20
 
 INTERVALO_POLL_S = 1.0
 FALLOS_PARA_BLE = 3
 REINTENTO_WIFI_S = 10.0
-BLOQUEO_SYNC_S = 4.0  # ignora el eco del ESP32 justo después de un cambio local
+BLOQUEO_SYNC_S = 4.0
 
 
 def enviar_notificacion_externa(titulo: str, mensaje: str):
-    """Muestra la notificación fuera de la app (barra de Android o escritorio)."""
     def _notificar():
         try:
             if nativo_notif:
@@ -55,16 +53,6 @@ def enviar_notificacion_externa(titulo: str, mensaje: str):
     threading.Thread(target=_notificar, daemon=True).start()
 
 
-def pct_entre(d: float, vacio: float, lleno: float) -> float:
-    if vacio == lleno:
-        return 0.0
-    p = (vacio - d) / (vacio - lleno) * 100.0
-    return max(0.0, min(100.0, p))
-
-
-# =========================================================
-# ENLACE BLUETOOTH (bleak en su propio hilo + event loop)
-# =========================================================
 class EnlaceBLE:
     def __init__(self, al_recibir, al_cambiar_estado):
         self.al_recibir = al_recibir
@@ -90,7 +78,7 @@ class EnlaceBLE:
         try:
             dispositivo = await BleakScanner.find_device_by_name(NOMBRE_BLE_ESP32, timeout=6.0)
             if dispositivo is None:
-                self.al_cambiar_estado(False, "No se encontró el PetFeeder por Bluetooth.")
+                self.al_cambiar_estado(False, "No se encontro el PetFeeder por Bluetooth.")
                 return
             self.cliente = BleakClient(dispositivo, disconnected_callback=self._al_desconectar)
             await self.cliente.connect()
@@ -107,7 +95,7 @@ class EnlaceBLE:
     def _al_desconectar(self, _cliente):
         if self.conectado:
             self.conectado = False
-            self.al_cambiar_estado(False, "Se perdió el enlace Bluetooth.")
+            self.al_cambiar_estado(False, "Se perdio el enlace Bluetooth.")
 
     def _al_notificar(self, _caracteristica, datos: bytearray):
         self._buffer += bytes(datos)
@@ -116,7 +104,7 @@ class EnlaceBLE:
             try:
                 self.al_recibir(json.loads(linea.decode("utf-8")))
             except (ValueError, UnicodeDecodeError):
-                pass  # fragmento perdido: se resincroniza con la siguiente línea
+                pass
         if len(self._buffer) > 4096:
             self._buffer = b""
 
@@ -130,7 +118,7 @@ class EnlaceBLE:
         if self._lock_envio is None:
             self._lock_envio = asyncio.Lock()
         datos = texto.encode("utf-8")
-        async with self._lock_envio:  # evita que dos comandos intercalen fragmentos
+        async with self._lock_envio:
             try:
                 for i in range(0, len(datos), TAM_FRAGMENTO_BLE):
                     await self.cliente.write_gatt_char(
@@ -153,7 +141,7 @@ class EnlaceBLE:
 
 
 def main(page: ft.Page):
-    page.title = "PetFeeder Híbrido (Wi-Fi / BLE)"
+    page.title = "PetFeeder Hibrido (Wi-Fi / BLE)"
     page.theme_mode = ft.ThemeMode.DARK
     page.bgcolor = "#121212"
     page.padding = 0
@@ -165,23 +153,10 @@ def main(page: ft.Page):
     except Exception:
         pass
 
-    # =========================================================
-    # CALIBRACIÓN DE LOS 2 SENSORES ULTRASÓNICOS (en cm)
-    # Debe coincidir con el main.py del ESP32
-    # =========================================================
-    TOLVA_VACIA_CM = 10.0
-    TOLVA_LLENA_CM = 3.0
-    ALERTA_TOLVA_PCT = 15.0
-    REARME_ALERTA_TOLVA_PCT = 30.0
-
-    PLATO_VACIO_CM = 5.5
-    PLATO_LLENO_CM = 4.5
-    UMBRAL_OMITIR_PORCENTAJE = 25.0
-
     estado = {
         "conectado": False,
-        "modo_preferido": "AUTO",       # "AUTO" (Wi-Fi -> BLE) o "BLE" (Solo Bluetooth)
-        "transporte_activo": "NINGUNO",  # "WIFI", "BLE" o "NINGUNO"
+        "modo_preferido": "AUTO",
+        "transporte_activo": "NINGUNO",
         "fallos_wifi": 0,
         "ultimo_intento_wifi": 0.0,
         "cola_comandos": [],
@@ -190,13 +165,12 @@ def main(page: ft.Page):
         "horarios": ["09:00", "13:00", "17:00"],
         "segundos": 1.5,
         "ejecutando": True,
-        "dist_plato_cm": PLATO_VACIO_CM,
-        "porcentaje_plato": 0.0,
-        "porcentaje_tolva": 0.0,
-        "ultima_porcion_pct": 0.0,
         "dispensando": False,
+        "fase": "REPOSO",
+        "angulo": 0,
+        "angulo_max": 60,
+        "compuerta_abierta": False,
         "ultimo_evento_id": None,
-        "alerta_tolva_enviada": False,
         "notificaciones": [],
         "bloqueo_horarios_hasta": 0.0,
         "bloqueo_activo_hasta": 0.0,
@@ -204,72 +178,8 @@ def main(page: ft.Page):
     }
 
     lock_ui = threading.RLock()
-    enlace_ble = None  # se crea al final de main()
+    enlace_ble = None
 
-    # =========================================================
-    # COMPONENTE VISUAL: CILINDRO DE CAPACIDAD
-    # =========================================================
-    ALTURA_CILINDRO = 135
-    ANCHO_CILINDRO = 86
-
-    def crear_cilindro(color_inicial: str):
-        relleno = ft.Container(
-            width=ANCHO_CILINDRO,
-            height=4,
-            bgcolor=color_inicial,
-            border_radius=ft.BorderRadius.only(bottom_left=16, bottom_right=16, top_left=4, top_right=4),
-            animate=ft.Animation(400, ft.AnimationCurve.EASE_OUT),
-        )
-        txt_pct = ft.Text("0 %", size=18, weight=ft.FontWeight.BOLD, color="white")
-        tapa_superior = ft.Container(
-            width=ANCHO_CILINDRO,
-            height=14,
-            bgcolor="#3a3f4b",
-            border=ft.Border.all(1.5, "#626a7d"),
-            border_radius=ft.BorderRadius.all(45),
-        )
-        cuerpo = ft.Container(
-            width=ANCHO_CILINDRO,
-            height=ALTURA_CILINDRO,
-            bgcolor="#1b1e24",
-            border=ft.Border.all(1.5, "#525866"),
-            border_radius=ft.BorderRadius.only(
-                top_left=10, top_right=10, bottom_left=18, bottom_right=18
-            ),
-            clip_behavior=ft.ClipBehavior.HARD_EDGE,
-            content=ft.Stack(
-                controls=[
-                    ft.Container(alignment=ft.Alignment.BOTTOM_CENTER, content=relleno),
-                    ft.Container(
-                        left=10,
-                        top=6,
-                        bottom=6,
-                        width=10,
-                        bgcolor="#18ffffff",
-                        border_radius=8,
-                    ),
-                    ft.Container(alignment=ft.Alignment.CENTER, content=txt_pct),
-                ]
-            ),
-        )
-
-        widget_cilindro = ft.Column(
-            spacing=0,
-            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            controls=[tapa_superior, cuerpo],
-        )
-        return widget_cilindro, relleno, txt_pct
-
-    def actualizar_cilindro(relleno: ft.Container, txt_pct: ft.Text, porcentaje: float, color: str, texto_custom: str = None):
-        pct_clamped = max(0.0, min(100.0, porcentaje))
-        altura_px = max(4, int((pct_clamped / 100.0) * (ALTURA_CILINDRO - 4)))
-        relleno.height = altura_px
-        relleno.bgcolor = color
-        txt_pct.value = texto_custom if texto_custom else f"{pct_clamped:.0f} %"
-
-    # =========================================================
-    # SISTEMA DE NOTIFICACIONES
-    # =========================================================
     lista_notif_col = ft.Column(spacing=6)
     txt_aviso_principal = ft.Text(
         "Bienvenido a PetFeeder.",
@@ -327,20 +237,17 @@ def main(page: ft.Page):
             redibujar_notificaciones()
             page.update()
 
-    # =========================================================
-    # 1. CABECERA Y CONEXIÓN HÍBRIDA (WI-FI + BLUETOOTH BLE)
-    # =========================================================
-    txt_conexion = ft.Text("● Desconectado", color="#ff5555", weight=ft.FontWeight.BOLD, size=13)
+    txt_conexion = ft.Text("Desconectado", color="#ff5555", weight=ft.FontWeight.BOLD, size=13)
 
     def actualizar_indicador_conexion():
         if not estado["conectado"]:
-            txt_conexion.value, txt_conexion.color = "● Desconectado", "#ff5555"
+            txt_conexion.value, txt_conexion.color = "Desconectado", "#ff5555"
         elif estado["transporte_activo"] == "WIFI":
-            txt_conexion.value, txt_conexion.color = "● Wi-Fi", "#50fa7b"
+            txt_conexion.value, txt_conexion.color = "Wi-Fi", "#50fa7b"
         elif estado["transporte_activo"] == "BLE":
-            txt_conexion.value, txt_conexion.color = "● Bluetooth", "#bd93f9"
+            txt_conexion.value, txt_conexion.color = "Bluetooth", "#bd93f9"
         else:
-            txt_conexion.value, txt_conexion.color = "● Buscando...", "#f1fa8c"
+            txt_conexion.value, txt_conexion.color = "Buscando...", "#f1fa8c"
         page.update()
 
     header = ft.Container(
@@ -388,7 +295,7 @@ def main(page: ft.Page):
                 estado["transporte_activo"] = "NINGUNO"
         else:
             input_ip.disabled = False
-            registrar_notificacion("Modo Automático: Wi-Fi con respaldo BLE.", "info")
+            registrar_notificacion("Modo Automatico: Wi-Fi con respaldo BLE.", "info")
         actualizar_indicador_conexion()
 
     selector_modo = ft.Dropdown(
@@ -397,7 +304,7 @@ def main(page: ft.Page):
         text_size=12,
         border_radius=10,
         options=[
-            ft.dropdown.Option("AUTO", "Wi-Fi → BLE"),
+            ft.dropdown.Option("AUTO", "Wi-Fi -> BLE"),
             ft.dropdown.Option("BLE", "Solo BLE"),
         ],
         on_select=cambiar_modo_red,
@@ -456,9 +363,6 @@ def main(page: ft.Page):
         ],
     )
 
-    # =========================================================
-    # 2. PANEL DE SENSORES CON CILINDROS GEMELOS CENTRADOS
-    # =========================================================
     txt_estado_sis = ft.Text("Activo", color="#50fa7b", weight=ft.FontWeight.BOLD, size=14)
 
     def pintar_estado_sistema(activo: bool):
@@ -488,44 +392,49 @@ def main(page: ft.Page):
         text_align=ft.TextAlign.CENTER,
     )
 
-    cilindro_plato, relleno_plato, txt_pct_plato = crear_cilindro("#50fa7b")
-    cilindro_tolva, relleno_tolva, txt_pct_tolva = crear_cilindro("#bd93f9")
-    txt_pct_tolva.value = "-- %"
-
-    txt_dist_plato = ft.Text("Distancia: -- cm", size=11, color="#bbbbbb", text_align=ft.TextAlign.CENTER)
-    txt_dist_tolva = ft.Text("Distancia: -- cm", size=11, color="#bbbbbb", text_align=ft.TextAlign.CENTER)
-
-    txt_porcion_servida = ft.Text(
-        "Última porción servida: +0 % de plato",
-        size=13,
+    txt_estado_compuerta = ft.Text(
+        "COMPUERTA CERRADA (0 deg)",
+        size=15,
         weight=ft.FontWeight.BOLD,
+        color="#50fa7b",
+        text_align=ft.TextAlign.CENTER,
+    )
+    barra_servo = ft.ProgressBar(
+        value=0.0,
+        color="#50fa7b",
+        bgcolor="#3a3f4b",
+        height=12,
+        border_radius=6,
+    )
+    txt_ultima_porcion = ft.Text(
+        "Ultima porcion: --",
+        size=12,
         color="#8be9fd",
         text_align=ft.TextAlign.CENTER,
     )
     txt_flujo_croquetas = ft.Text(
-        "● Sin vaciado de croquetas",
+        "Motor en reposo",
         size=12,
         weight=ft.FontWeight.BOLD,
         color="#aaaaaa",
         text_align=ft.TextAlign.CENTER,
     )
 
-    # Tiempo de apertura por porción
     txt_segundos = ft.Text(
-        f"Apertura por porción: {estado['segundos']:.1f} s",
+        f"Apertura por porcion: {estado['segundos']:.1f} s",
         size=12,
         color="#bbbbbb",
         text_align=ft.TextAlign.CENTER,
     )
 
     def segundos_cambiando(e):
-        txt_segundos.value = f"Apertura por porción: {slider_segundos.value:.1f} s"
+        txt_segundos.value = f"Apertura por porcion: {slider_segundos.value:.1f} s"
         page.update()
 
     def segundos_confirmados(e):
         estado["segundos"] = round(slider_segundos.value, 1)
         estado["bloqueo_segundos_hasta"] = time.time() + BLOQUEO_SYNC_S
-        registrar_notificacion(f"Porción ajustada a {estado['segundos']:.1f} s de apertura.", "info")
+        registrar_notificacion(f"Porcion ajustada a {estado['segundos']:.1f} s de apertura.", "info")
         enviar_comando({"comando": "CONFIGURAR", "segundos": estado["segundos"]})
 
     slider_segundos = ft.Slider(
@@ -539,7 +448,7 @@ def main(page: ft.Page):
         on_change_end=segundos_confirmados,
     )
 
-    panel_sensores = ft.Container(
+    panel_control = ft.Container(
         bgcolor="#1e1e1e",
         border_radius=12,
         padding=14,
@@ -564,42 +473,22 @@ def main(page: ft.Page):
                     ],
                 ),
                 ft.Divider(height=1, color="#333333"),
-                ft.Row(
-                    alignment=ft.MainAxisAlignment.SPACE_EVENLY,
-                    vertical_alignment=ft.CrossAxisAlignment.START,
-                    controls=[
-                        ft.Container(
-                            bgcolor="#262930",
-                            border_radius=12,
-                            padding=12,
-                            expand=True,
-                            content=ft.Column(
-                                spacing=6,
-                                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                                controls=[
-                                    ft.Text("🥣 PLATO", size=13, weight=ft.FontWeight.BOLD, color="#8be9fd"),
-                                    cilindro_plato,
-                                    txt_dist_plato,
-                                ],
-                            ),
-                        ),
-                        ft.Container(width=8),
-                        ft.Container(
-                            bgcolor="#262930",
-                            border_radius=12,
-                            padding=12,
-                            expand=True,
-                            content=ft.Column(
-                                spacing=6,
-                                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                                controls=[
-                                    ft.Text("📡 CONTENEDOR", size=13, weight=ft.FontWeight.BOLD, color="#bd93f9"),
-                                    cilindro_tolva,
-                                    txt_dist_tolva,
-                                ],
-                            ),
-                        ),
-                    ],
+                ft.Container(
+                    bgcolor="#262930",
+                    border_radius=12,
+                    padding=12,
+                    width=float("inf"),
+                    content=ft.Column(
+                        spacing=8,
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Text("SERVOMOTOR / COMPUERTA", size=12, color="#aaaaaa", weight=ft.FontWeight.BOLD),
+                            txt_estado_compuerta,
+                            barra_servo,
+                            txt_flujo_croquetas,
+                            txt_ultima_porcion,
+                        ],
+                    ),
                 ),
                 ft.Container(
                     bgcolor="#262930",
@@ -610,8 +499,6 @@ def main(page: ft.Page):
                         spacing=4,
                         horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
-                            txt_porcion_servida,
-                            txt_flujo_croquetas,
                             txt_segundos,
                             slider_segundos,
                         ],
@@ -621,9 +508,6 @@ def main(page: ft.Page):
         ),
     )
 
-    # =========================================================
-    # 3. MODALES (HORARIOS Y QUÉ ES / QUIÉNES SOMOS)
-    # =========================================================
     lista_horarios_col = ft.Column(spacing=6)
     input_nueva_hora = ft.TextField(hint_text="HH:MM (ej. 20:00)", text_align=ft.TextAlign.CENTER, width=170)
 
@@ -634,7 +518,7 @@ def main(page: ft.Page):
                 ft.Row(
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     controls=[
-                        ft.Text(f"🕒  {h}", size=16, weight=ft.FontWeight.BOLD),
+                        ft.Text(h, size=16, weight=ft.FontWeight.BOLD),
                         ft.IconButton(
                             icon=ft.Icons.REMOVE_CIRCLE,
                             icon_color="#dc3545",
@@ -656,12 +540,12 @@ def main(page: ft.Page):
     def agregar_hora(e):
         nueva = input_nueva_hora.value.strip()
         if len(nueva) == 4 and nueva[1] == ":":
-            nueva = "0" + nueva  # permite "9:30"
+            nueva = "0" + nueva
         if len(nueva) == 5 and nueva[2] == ":":
             hh, mm = nueva.split(":")
             if hh.isdigit() and mm.isdigit() and 0 <= int(hh) <= 23 and 0 <= int(mm) <= 59:
                 if nueva in estado["horarios"]:
-                    registrar_notificacion(f"{nueva} ya está programado.", "info")
+                    registrar_notificacion(f"{nueva} ya esta programado.", "info")
                     return
                 estado["horarios"].append(nueva)
                 estado["horarios"].sort()
@@ -669,7 +553,7 @@ def main(page: ft.Page):
                 refrescar_modal_horarios()
                 sincronizar_horarios()
                 return
-        registrar_notificacion("Formato inválido. Usa HH:MM (ej. 09:00)", "alerta")
+        registrar_notificacion("Formato invalido. Usa HH:MM (ej. 09:00)", "alerta")
 
     def eliminar_hora(hora):
         if hora in estado["horarios"]:
@@ -684,7 +568,7 @@ def main(page: ft.Page):
         enviar_comando({"comando": "ACTUALIZAR_HORARIOS", "horas": estado["horarios"]})
 
     modal_horarios = ft.AlertDialog(
-        title=ft.Text("Programación de horarios", text_align=ft.TextAlign.CENTER),
+        title=ft.Text("Programacion de horarios", text_align=ft.TextAlign.CENTER),
         content=ft.Column(
             tight=True,
             width=260,
@@ -705,15 +589,15 @@ def main(page: ft.Page):
     )
 
     modal_info = ft.AlertDialog(
-        title=ft.Text("¿Qué es / Quiénes somos?", text_align=ft.TextAlign.CENTER),
+        title=ft.Text("Acerca de PetFeeder", text_align=ft.TextAlign.CENTER),
         content=ft.Text(
-            "PetFeeder — Dispensador Inteligente Híbrido:\n\n"
-            "• Conexión Dual: opera por Wi-Fi local y conmuta automáticamente a Bluetooth BLE "
+            "PetFeeder - Dispensador con ESP32:\n\n"
+            "- Conexion Dual: opera por Wi-Fi local y conmuta a Bluetooth BLE "
             "si no hay red disponible.\n"
-            "• Horarios autónomos: el dispensador guarda y ejecuta los horarios por sí mismo, "
-            "aunque la app esté cerrada.\n"
-            "• Cilindro Contenedor y Plato: monitoreo ultrasónico en tiempo real.\n"
-            "• Protección automática: si el plato tiene >= 25% de alimento, omite el llenado.",
+            "- Control del servomotor: permite servir porciones temporizadas "
+            "o abrir y cerrar la compuerta manualmente.\n"
+            "- Horarios autonomos: el ESP32 guarda y ejecuta los horarios "
+            "aunque la app este cerrada.",
             text_align=ft.TextAlign.LEFT,
         ),
         actions=[ft.TextButton("Entendido", on_click=lambda e: page.pop_dialog())],
@@ -723,16 +607,12 @@ def main(page: ft.Page):
         refrescar_modal_horarios()
         page.show_dialog(modal_horarios)
 
-    # =========================================================
-    # 4. ENVÍO DE COMANDOS (Wi-Fi, BLE o cola)
-    # =========================================================
     def comando_hora():
         n = datetime.now()
         return {"comando": "SET_HORA", "t": [n.year, n.month, n.day, n.hour, n.minute, n.second]}
 
     def encolar(cmd: dict):
-        # Nunca se encola un servido: servir comida tarde es peor que no servirla
-        if cmd.get("comando") == "SERVIR_MANUAL":
+        if cmd.get("comando") in ("SERVIR_MANUAL", "ABRIR_COMPUERTA", "CERRAR_COMPUERTA"):
             return
         cola = [c for c in estado["cola_comandos"] if c.get("comando") != cmd.get("comando")]
         cola.append(cmd)
@@ -744,10 +624,10 @@ def main(page: ft.Page):
             r.raise_for_status()
         except requests.RequestException:
             encolar(cmd)
-            if cmd.get("comando") == "SERVIR_MANUAL":
-                registrar_notificacion("No se pudo enviar la orden de servido.", "error")
+            if cmd.get("comando") in ("SERVIR_MANUAL", "ABRIR_COMPUERTA", "CERRAR_COMPUERTA"):
+                registrar_notificacion("No se pudo enviar la orden al servomotor.", "error")
             else:
-                registrar_notificacion("Sin respuesta del ESP32; el cambio se reenviará.", "alerta")
+                registrar_notificacion("Sin respuesta del ESP32; el cambio se reenviara.", "alerta")
 
     def enviar_comando(cmd: dict):
         transporte = estado["transporte_activo"]
@@ -769,47 +649,69 @@ def main(page: ft.Page):
         estado["fallos_wifi"] = 0
         actualizar_indicador_conexion()
         registrar_notificacion(mensaje, "ok")
-        enviar_comando(comando_hora())  # el ESP32 necesita hora para los horarios
+        enviar_comando(comando_hora())
         vaciar_cola()
 
-    # =========================================================
-    # 5. BOTONES DE CONTROL CENTRADOS
-    # =========================================================
-    def intentar_dispensar(origen: str = "manual"):
+    def intentar_dispensar():
         if not estado["conectado"] or estado["transporte_activo"] == "NINGUNO":
             registrar_notificacion("No hay enlace con el ESP32.", "error")
             return
         if not estado["activo"]:
-            registrar_notificacion("El sistema está desactivado. Actívalo para servir.", "alerta")
+            registrar_notificacion("El sistema esta desactivado. Activalo para servir.", "alerta")
             return
         if estado["dispensando"]:
-            registrar_notificacion("Ya se está sirviendo una porción.", "info")
-            return
-        if estado["porcentaje_plato"] >= UMBRAL_OMITIR_PORCENTAJE:
-            razon = (
-                f"Llenado omitido ({origen}): El plato aún tiene {estado['porcentaje_plato']:.0f}% "
-                f"de alimento ({estado['dist_plato_cm']:.1f} cm). No se accionó el motor."
-            )
-            registrar_notificacion(razon, "alerta")
+            registrar_notificacion("Ya se esta sirviendo una porcion.", "info")
             return
 
         enviar_comando({"comando": "SERVIR_MANUAL", "segundos": estado["segundos"]})
         registrar_notificacion(f"Orden de servido enviada ({estado['segundos']:.1f} s).", "info")
 
+    def mover_compuerta_manual(accion: str):
+        if not estado["conectado"] or estado["transporte_activo"] == "NINGUNO":
+            registrar_notificacion("No hay enlace con el ESP32.", "error")
+            return
+        if accion == "abrir":
+            enviar_comando({"comando": "ABRIR_COMPUERTA"})
+            registrar_notificacion("Enviando orden: ABRIR compuerta.", "info")
+        else:
+            enviar_comando({"comando": "CERRAR_COMPUERTA"})
+            registrar_notificacion("Enviando orden: CERRAR compuerta.", "info")
+
     btn_servir = ft.Button(
-        content="Servir ahora",
+        content="Servir porcion",
         icon=ft.Icons.RESTAURANT,
         bgcolor="#28a745",
         color="white",
         height=48,
         expand=True,
-        on_click=lambda e: intentar_dispensar("manual"),
+        on_click=lambda e: intentar_dispensar(),
+    )
+
+    btn_abrir = ft.Button(
+        content="Abrir",
+        icon=ft.Icons.LOCK_OPEN,
+        bgcolor="#1f6aa5",
+        color="white",
+        height=44,
+        expand=True,
+        on_click=lambda e: mover_compuerta_manual("abrir"),
+    )
+
+    btn_cerrar = ft.Button(
+        content="Cerrar",
+        icon=ft.Icons.LOCK,
+        bgcolor="#6c757d",
+        color="white",
+        height=44,
+        expand=True,
+        on_click=lambda e: mover_compuerta_manual("cerrar"),
     )
 
     botones = ft.Column(
         spacing=8,
         controls=[
             ft.Row(controls=[btn_servir]),
+            ft.Row(controls=[btn_abrir, btn_cerrar]),
             ft.Row(
                 controls=[
                     ft.OutlinedButton(
@@ -820,7 +722,7 @@ def main(page: ft.Page):
                         on_click=abrir_horarios,
                     ),
                     ft.OutlinedButton(
-                        content="¿Qué es?",
+                        content="Info",
                         icon=ft.Icons.INFO_OUTLINE,
                         height=44,
                         expand=True,
@@ -857,39 +759,29 @@ def main(page: ft.Page):
         ),
     )
 
-    # =========================================================
-    # 6. APLICAR EL ESTADO QUE MANDA EL ESP32
-    # =========================================================
     def notificar_evento(ev: dict):
         tipo = ev.get("tipo", "")
-        etiqueta = "programado" if ev.get("origen") == "horario" else "manual"
+        origen = ev.get("origen", "manual")
+        etiqueta = "programado" if origen == "horario" else origen
         hora = ev.get("hora", "--:--")
 
         if tipo == "servido":
-            porcion = float(ev.get("plato_despues", 0)) - float(ev.get("plato_antes", 0))
-            estado["ultima_porcion_pct"] = porcion
-            txt_porcion_servida.value = (
-                f"Última porción servida: {porcion:+.0f} % de plato ({float(ev.get('segundos', 0)):.1f} s)"
-            )
-            extra = " Se cerró antes: plato lleno." if ev.get("cierre") == "plato_lleno" else ""
+            seg = float(ev.get("segundos", 0))
+            txt_ultima_porcion.value = f"Ultima porcion: {seg:.1f} s ({etiqueta}, {hora})"
             registrar_notificacion(
-                f"Porción servida ({etiqueta}, {hora}): {porcion:+.0f} % de plato.{extra}",
-                "ok", externa=True, titulo_ext="Comida servida",
+                f"Porcion servida ({etiqueta}, {hora}): {seg:.1f} s.",
+                "ok",
+                externa=True,
+                titulo_ext="Comida servida",
             )
-        elif tipo == "omitido":
-            registrar_notificacion(
-                f"Llenado omitido ({etiqueta}, {hora}): el plato aún tiene {ev.get('plato_pct', 0)} %.",
-                "alerta", externa=(etiqueta == "programado"), titulo_ext="Llenado omitido",
-            )
-        elif tipo == "bloqueado":
-            registrar_notificacion(
-                "Servido bloqueado: el contenedor está vacío.",
-                "error", externa=True, titulo_ext="Contenedor vacío",
-            )
+        elif tipo == "abierta":
+            registrar_notificacion(f"Compuerta abierta manualmente ({etiqueta}, {hora}).", "info")
+        elif tipo == "cerrada":
+            registrar_notificacion(f"Compuerta cerrada manualmente ({etiqueta}, {hora}).", "ok")
         elif tipo == "ignorado":
-            registrar_notificacion(f"Orden {etiqueta} ignorada: el sistema está desactivado.", "alerta")
+            registrar_notificacion(f"Orden {etiqueta} ignorada: el sistema esta desactivado.", "alerta")
         elif tipo == "ocupado":
-            registrar_notificacion("El dispensador ya estaba sirviendo una porción.", "info")
+            registrar_notificacion("El dispensador ya estaba sirviendo una porcion.", "info")
 
     def aplicar_estado(data: dict):
         if not isinstance(data, dict):
@@ -897,39 +789,39 @@ def main(page: ft.Page):
         with lock_ui:
             ahora = time.time()
 
-            try:
-                d_plato = float(data.get("distancia_plato_cm", estado["dist_plato_cm"]))
-                d_tolva = float(data.get("distancia_tolva_cm", TOLVA_VACIA_CM))
-            except (TypeError, ValueError):
-                return
+            angulo = int(data.get("angulo", estado["angulo"]))
+            angulo_max = max(1, int(data.get("angulo_max", estado["angulo_max"])))
+            abierta = bool(data.get("compuerta_abierta", angulo > 0))
+            fase = str(data.get("fase", "REPOSO"))
 
-            pct_plato = pct_entre(d_plato, PLATO_VACIO_CM, PLATO_LLENO_CM)
-            pct_tolva = pct_entre(d_tolva, TOLVA_VACIA_CM, TOLVA_LLENA_CM)
-            estado["dist_plato_cm"] = d_plato
-            estado["porcentaje_plato"] = pct_plato
-            estado["porcentaje_tolva"] = pct_tolva
-
-            actualizar_cilindro(relleno_plato, txt_pct_plato, pct_plato, "#50fa7b")
-            if pct_tolva <= ALERTA_TOLVA_PCT:
-                color_tolva = "#ff5555"
-            elif pct_tolva <= 40:
-                color_tolva = "#ffb86c"
-            else:
-                color_tolva = "#bd93f9"
-            actualizar_cilindro(relleno_tolva, txt_pct_tolva, pct_tolva, color_tolva)
-            txt_dist_plato.value = f"Distancia: {d_plato:.1f} cm"
-            txt_dist_tolva.value = f"Distancia: {d_tolva:.1f} cm"
-
-            # Flujo de croquetas
+            estado["angulo"] = angulo
+            estado["angulo_max"] = angulo_max
+            estado["compuerta_abierta"] = abierta
+            estado["fase"] = fase
             estado["dispensando"] = bool(data.get("dispensando", False))
+
+            progreso = max(0.0, min(1.0, angulo / float(angulo_max)))
+            barra_servo.value = progreso
+
             if estado["dispensando"]:
-                txt_flujo_croquetas.value = "● Vaciando croquetas..."
+                txt_estado_compuerta.value = f"{fase} ({angulo} deg)"
+                txt_estado_compuerta.color = "#f1fa8c"
+                barra_servo.color = "#f1fa8c"
+                txt_flujo_croquetas.value = "Sirviendo croquetas..."
                 txt_flujo_croquetas.color = "#f1fa8c"
+            elif abierta:
+                txt_estado_compuerta.value = f"COMPUERTA ABIERTA ({angulo} deg)"
+                txt_estado_compuerta.color = "#ffb86c"
+                barra_servo.color = "#ffb86c"
+                txt_flujo_croquetas.value = "Abierta en modo manual"
+                txt_flujo_croquetas.color = "#ffb86c"
             else:
-                txt_flujo_croquetas.value = "● Sin vaciado de croquetas"
+                txt_estado_compuerta.value = f"COMPUERTA CERRADA ({angulo} deg)"
+                txt_estado_compuerta.color = "#50fa7b"
+                barra_servo.color = "#50fa7b"
+                txt_flujo_croquetas.value = "Motor en reposo"
                 txt_flujo_croquetas.color = "#aaaaaa"
 
-            # Estado del sistema (el ESP32 es la fuente de verdad)
             if "activo" in data and ahora > estado["bloqueo_activo_hasta"]:
                 activo = bool(data["activo"])
                 if activo != estado["activo"]:
@@ -937,7 +829,6 @@ def main(page: ft.Page):
                     switch_activo.value = activo
                     pintar_estado_sistema(activo)
 
-            # Horarios guardados en el ESP32
             horas = data.get("horarios")
             if isinstance(horas, list) and ahora > estado["bloqueo_horarios_hasta"]:
                 horas = sorted(str(h) for h in horas)
@@ -946,47 +837,31 @@ def main(page: ft.Page):
                     pintar_horarios()
                     refrescar_modal_horarios()
 
-            # Segundos por porción
             if "segundos" in data and ahora > estado["bloqueo_segundos_hasta"]:
                 try:
                     seg = round(float(data["segundos"]), 1)
                     if seg != estado["segundos"]:
                         estado["segundos"] = seg
                         slider_segundos.value = seg
-                        txt_segundos.value = f"Apertura por porción: {seg:.1f} s"
+                        txt_segundos.value = f"Apertura por porcion: {seg:.1f} s"
                 except (TypeError, ValueError):
                     pass
 
-            # Reloj del dispensador
             sufijo = "" if data.get("hora_valida") else " (sin sincronizar)"
             txt_hora_esp32.value = f"Hora del dispensador: {data.get('hora', '--:--')}{sufijo}"
 
-            # Alerta del contenedor con histéresis
-            if pct_tolva <= ALERTA_TOLVA_PCT and not estado["alerta_tolva_enviada"]:
-                estado["alerta_tolva_enviada"] = True
-                registrar_notificacion(
-                    f"Contenedor casi vacío ({pct_tolva:.0f} %). Rellénalo.",
-                    "error", externa=True, titulo_ext="Contenedor bajo",
-                )
-            elif pct_tolva >= REARME_ALERTA_TOLVA_PCT:
-                estado["alerta_tolva_enviada"] = False
-
-            # Eventos nuevos del ESP32
             ev = data.get("evento")
             if isinstance(ev, dict):
                 ev_id = int(ev.get("id", 0))
                 ultimo = estado["ultimo_evento_id"]
                 if ultimo is None or ev_id < ultimo:
-                    estado["ultimo_evento_id"] = ev_id  # primera lectura o ESP32 reiniciado
+                    estado["ultimo_evento_id"] = ev_id
                 elif ev_id > ultimo:
                     estado["ultimo_evento_id"] = ev_id
                     notificar_evento(ev)
 
             page.update()
 
-    # =========================================================
-    # 7. CICLO DE COMUNICACIÓN (Wi-Fi con respaldo BLE)
-    # =========================================================
     def leer_estado_wifi(timeout: float):
         ip = estado["ip"]
         if not ip:
@@ -1038,10 +913,9 @@ def main(page: ft.Page):
             asegurar_ble()
             return
 
-        # Modo AUTO
         usando_ble = estado["transporte_activo"] == "BLE"
         if usando_ble and time.time() - estado["ultimo_intento_wifi"] < REINTENTO_WIFI_S:
-            return  # por BLE el estado llega solo, por notificaciones
+            return
         estado["ultimo_intento_wifi"] = time.time()
 
         datos = leer_estado_wifi(timeout=1.0 if usando_ble else 2.0)
@@ -1063,31 +937,28 @@ def main(page: ft.Page):
         if estado["transporte_activo"] == "WIFI":
             estado["transporte_activo"] = "NINGUNO"
             actualizar_indicador_conexion()
-            registrar_notificacion("Se perdió el Wi-Fi. Buscando por Bluetooth...", "alerta")
+            registrar_notificacion("Se perdio el Wi-Fi. Buscando por Bluetooth...", "alerta")
 
         if BLE_DISPONIBLE:
             asegurar_ble()
         elif estado["fallos_wifi"] == FALLOS_PARA_BLE:
-            registrar_notificacion("El ESP32 no responde por Wi-Fi y BLE no está disponible.", "error")
+            registrar_notificacion("El ESP32 no responde por Wi-Fi y BLE no esta disponible.", "error")
 
     def bucle_comunicacion():
         while estado["ejecutando"]:
             try:
                 ciclo_comunicacion()
             except Exception as ex:
-                print("Error en el ciclo de comunicación:", ex)
+                print("Error en el ciclo de comunicacion:", ex)
             time.sleep(INTERVALO_POLL_S)
 
-    # =========================================================
-    # 8. MONTAJE DE LA PÁGINA Y ARRANQUE
-    # =========================================================
     page.add(
         ft.SafeArea(
             content=ft.Container(
                 padding=14,
                 content=ft.Column(
                     spacing=12,
-                    controls=[header, wifi_bar, panel_sensores, botones, panel_notif],
+                    controls=[header, wifi_bar, panel_control, botones, panel_notif],
                 ),
             )
         )
@@ -1097,7 +968,7 @@ def main(page: ft.Page):
         enlace_ble = EnlaceBLE(ble_datos, ble_estado_cambiado)
 
     refrescar_modal_horarios()
-    registrar_notificacion("Listo. Ingresa la IP y pulsa Conectar.", "info")
+    registrar_notificacion("Listo. Ingresa la IP o usa Solo BLE y pulsa Conectar.", "info")
     threading.Thread(target=bucle_comunicacion, daemon=True).start()
 
 
